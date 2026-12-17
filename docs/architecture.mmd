@@ -1,0 +1,50 @@
+flowchart TB
+  user([User / browser])
+  sim([simulate-match.js<br/>source of match events])
+
+  subgraph APP[Application services - Node.js]
+    team[team-service :3001<br/>transfers, ACID transactions]
+    match[match-service :3002<br/>JSON → Protobuf]
+    relay[outbox-relay<br/>outbox → Kafka]
+    scoring[scoring-service<br/>consumer group: scoring<br/>scales up to 3]
+    notif[notification-service<br/>consumer group: notifications]
+    query[query-service :3000<br/>read API + UI]
+  end
+
+  subgraph PG[PostgreSQL 16]
+    primary[(primary<br/>all writes<br/>player_points: LIST partitions by gameweek<br/>outbox, processed_events)]
+    replica[(replica<br/>hot standby, read only)]
+  end
+
+  subgraph KAFKA[Apache Kafka cluster - 3 brokers, KRaft]
+    t1[[match-events<br/>3 partitions, key = match_id<br/>RF 3, min ISR 2, Protobuf]]
+    t2[[team-events<br/>3 partitions, key = team_id<br/>RF 3, min ISR 2, JSON]]
+    t3[[match-events-dlq<br/>broken messages, RF 3]]
+    brokers[brokers kafka-1, kafka-2, kafka-3<br/>each = broker + controller<br/>Raft quorum: 2 of 3]
+  end
+
+  redis[(Redis, AOF on<br/>sorted set: leaderboard<br/>list: event feed)]
+
+  user -- REST/JSON --> team
+  user -- REST/JSON --> query
+  sim -- REST/JSON --> match
+
+  team -- "BEGIN … FOR UPDATE … COMMIT<br/>business data + outbox in one transaction" --> primary
+  relay -- "SELECT … FOR UPDATE SKIP LOCKED" --> primary
+  relay -- "publish, acks=all" --> t2
+  match -- "publish, acks=all" --> t1
+
+  primary == "streaming replication (WAL)<br/>asynchronous, slot replica_slot" ==> replica
+
+  t1 -- consume --> scoring
+  scoring -- "transaction: processed_events +<br/>player_points + team points" --> primary
+  scoring -- "ZADD after COMMIT" --> redis
+  scoring -. "error → DLQ" .-> t3
+
+  t1 -- consume --> notif
+  t2 -- consume --> notif
+  notif -- "LPUSH feed" --> redis
+
+  query -- "reads (read-your-writes by LSN)" --> replica
+  query -. "fallback if the replica is behind/down" .-> primary
+  query -- "ZREVRANGE" --> redis

@@ -1,0 +1,251 @@
+name: fantasy-football
+
+# Shared settings for all Node.js services (one image, different start commands)
+x-app: &app
+  build: ./app
+  image: fantasy-football-app:latest
+  restart: unless-stopped
+  depends_on: &app-deps
+    postgres-primary: { condition: service_healthy }
+    postgres-replica: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    kafka-init: { condition: service_completed_successfully }
+  healthcheck: &app-health
+    test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+
+x-app-env: &app-env
+  PRIMARY_URL: postgres://fantasy:fantasy@postgres-primary:5432/fantasy
+  REPLICA_URL: postgres://fantasy:fantasy@postgres-replica:5432/fantasy
+  KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+  REDIS_URL: redis://redis:6379
+  TEAM_SERVICE_URL: http://team-service:3000
+  MATCH_SERVICE_URL: http://match-service:3000
+  QUERY_SERVICE_URL: http://query-service:3000
+
+# Shared settings for the 3 Kafka nodes (KRaft: each node is a broker and a controller).
+x-kafka: &kafka
+  image: apache/kafka:3.9.1
+  restart: unless-stopped
+  healthcheck:
+    # the check runs a small JVM tool, so give it its own small heap
+    test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 20
+    start_period: 20s
+    start_interval: 3s
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: 1jiRnm_nQUCAXRPGba9Dzw                     # the same id on all 3 nodes
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  # Each node also advertises its CONTROLLER listener by service name (see KAFKA_ADVERTISED_LISTENERS).
+  # Without it, a controller announces itself by container id, other nodes cannot resolve it,
+  # and after a restart the controllers keep re-electing a leader (election storm).
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3            # internal topic __consumer_offsets
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3    # internal topic __transaction_state
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"        # never make an out-of-date replica the leader
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_HEAP_OPTS: "-Xmx320m -Xms128m"                 # small heap so 3 brokers fit on a laptop
+
+services:
+  # ---------------- Storage ----------------
+  postgres-primary:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fantasy
+      POSTGRES_PASSWORD: fantasy
+      POSTGRES_DB: fantasy
+      REPLICATION_PASSWORD: replpass
+    command:
+      - postgres
+      - -c
+      - wal_level=replica          # write enough data to WAL for a replica
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_replication_slots=5
+      # - -c
+      # - synchronous_standby_names=replica1   # uncomment -> synchronous replication
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      - ./db/primary:/docker-entrypoint-initdb.d:ro
+    ports: ["5434:5432"]   # 5434, so it does not clash with a local PostgreSQL on 5432
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fantasy -d fantasy -h localhost"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  postgres-replica:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fantasy
+      REPLICATION_PASSWORD: replpass
+    entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
+    volumes:
+      - pg-replica-data:/var/lib/postgresql/data
+      - ./db/replica/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    ports: ["5435:5432"]
+    depends_on:
+      postgres-primary: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fantasy -d fantasy -h localhost"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # Redis with AOF (append-only file): the feed and the leaderboard survive a restart of Redis or Docker.
+  # Redis is still only a cache: the source of truth is PostgreSQL, the leaderboard is rebuilt from it.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", ""]
+    volumes:
+      - redis-data:/data
+    ports: ["6380:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Kafka: a cluster of 3 nodes in KRaft mode (no ZooKeeper). Each node is a broker AND a controller;
+  # the 3 controllers form a Raft quorum that keeps the cluster metadata (majority = 2 of 3).
+  # Every topic has 3 copies (replication factor 3) and min.insync.replicas=2:
+  # with acks=all a write succeeds only when at least 2 copies have it -> one broker can fail without data loss.
+  kafka-1:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:29092,CONTROLLER://kafka-1:9093
+    volumes: ["kafka-1-data:/var/lib/kafka/data"]
+    ports: ["29092:29092"]
+
+  kafka-2:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:29093,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:29093,CONTROLLER://kafka-2:9093
+    volumes: ["kafka-2-data:/var/lib/kafka/data"]
+    ports: ["29093:29093"]
+
+  kafka-3:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:29094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:29094,CONTROLLER://kafka-3:9093
+    volumes: ["kafka-3-data:/var/lib/kafka/data"]
+    ports: ["29094:29094"]
+
+  # One-time container: waits for all 3 brokers, creates the topics (RF 3, min ISR 2) and exits.
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    environment:
+      KAFKA_HEAP_OPTS: "-Xmx128m"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        B=kafka-1:9092,kafka-2:9092,kafka-3:9092
+        T=/opt/kafka/bin/kafka-topics.sh
+        until [ "$$(/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server $$B 2>/dev/null | grep -c '(id: ')" = 3 ]; do
+          echo "waiting for 3 brokers..."; sleep 2
+        done
+        $$T --bootstrap-server $$B --create --if-not-exists --topic match-events     --partitions 3 --replication-factor 3 --config min.insync.replicas=2
+        $$T --bootstrap-server $$B --create --if-not-exists --topic team-events      --partitions 3 --replication-factor 3 --config min.insync.replicas=2
+        $$T --bootstrap-server $$B --create --if-not-exists --topic match-events-dlq --partitions 1 --replication-factor 3 --config min.insync.replicas=2
+        $$T --bootstrap-server $$B --describe
+    restart: "no"
+
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.3.0
+    restart: unless-stopped
+    environment:
+      SPRING_CONFIG_ADDITIONAL-LOCATION: /config/kafka-ui.yml
+      JAVA_OPTS: "-Xmx256m"
+    volumes:
+      - ./config/kafka-ui.yml:/config/kafka-ui.yml:ro
+      - ./app/proto:/protofiles:ro
+    ports: ["8080:8080"]
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+
+  # ---------------- Application services ----------------
+  team-service:            # writes: users, transfers (transactions) -> outbox
+    <<: *app
+    command: ["node", "src/team-service.js"]
+    environment: { <<: *app-env, SERVICE_NAME: team-service, PORT: "3000" }
+    ports: ["3001:3000"]
+
+  outbox-relay:            # outbox (PostgreSQL) -> Kafka team-events
+    <<: *app
+    command: ["node", "src/outbox-relay.js"]
+    environment: { <<: *app-env, SERVICE_NAME: outbox-relay }
+    healthcheck: { disable: true }
+
+  match-service:           # match events -> Protobuf -> Kafka match-events
+    <<: *app
+    command: ["node", "src/match-service.js"]
+    environment: { <<: *app-env, SERVICE_NAME: match-service, PORT: "3000" }
+    ports: ["3002:3000"]
+
+  scoring-service:         # consumer group "scoring-service": points -> PostgreSQL + Redis
+    <<: *app
+    command: ["node", "src/scoring-service.js"]
+    environment: { <<: *app-env, SERVICE_NAME: scoring-service }
+    healthcheck: { disable: true }
+
+  notification-service:    # consumer group "notification-service": event feed in Redis
+    <<: *app
+    command: ["node", "src/notification-service.js"]
+    environment: { <<: *app-env, SERVICE_NAME: notification-service }
+    healthcheck: { disable: true }
+
+  query-service:           # reads: PostgreSQL replica + Redis, web page
+    <<: *app
+    command: ["node", "src/query-service.js"]
+    environment: { <<: *app-env, SERVICE_NAME: query-service, PORT: "3000" }
+    ports: ["3000:3000"]
+
+  # Creates 6 demo teams once, through the API (running it again duplicates nothing).
+  demo-seed:
+    <<: *app
+    command: ["node", "scripts/seed-teams.js"]
+    environment: { <<: *app-env, SERVICE_NAME: demo-seed }
+    restart: "no"
+    healthcheck: { disable: true }
+    depends_on:
+      team-service: { condition: service_healthy }
+      query-service: { condition: service_healthy }
+
+volumes:
+  pg-primary-data:
+  pg-replica-data:
+  redis-data:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:

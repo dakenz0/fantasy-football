@@ -1,0 +1,30 @@
+// Match event schema. It is encoded in Protobuf (binary format) and written to the Kafka topic match-events.
+// Schema evolution rules:
+//  - NEVER change or reuse field numbers (= 1, = 2 ...);
+//  - add a new field with a new number: old consumers just skip it (forward compatibility),
+//    new consumers get the default value from old messages (backward compatibility);
+//  - mark a removed field as reserved, so nobody takes its number.
+syntax = "proto3";
+
+package fantasy;
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  APPEARANCE = 1;   // the player started or came on
+  GOAL = 2;
+  ASSIST = 3;
+  YELLOW_CARD = 4;
+  RED_CARD = 5;
+  CLEAN_SHEET = 6;  // the player's team conceded no goals in the match
+}
+
+message MatchEvent {
+  string event_id = 1;        // UUID, idempotency key
+  int32 match_id = 2;         // partition key in Kafka
+  int32 gameweek_id = 3;      // partition key in PostgreSQL
+  int32 player_id = 4;
+  EventType type = 5;
+  int32 minute = 6;
+  int64 occurred_at_ms = 7;   // event time (unix ms)
+  int32 schema_version = 8;
+}

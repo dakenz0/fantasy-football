@@ -1,0 +1,13 @@
+# Kafka UI: web UI to see topics, partitions, messages and consumer groups.
+# The ProtobufFile serde shows binary Protobuf messages in a readable form.
+kafka:
+  clusters:
+    - name: fantasy-local
+      bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      serde:
+        - name: ProtobufFile
+          properties:
+            protobufFilesDir: /protofiles
+            protobufMessageNameByTopic:
+              match-events: fantasy.MatchEvent
+              match-events-dlq: fantasy.MatchEvent

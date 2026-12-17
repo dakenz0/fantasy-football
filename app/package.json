@@ -1,0 +1,25 @@
+{
+  "name": "fantasy-football",
+  "version": "1.0.0",
+  "description": "Fantasy football: data-intensive app (PostgreSQL primary+replica, Kafka, Redis, Protobuf)",
+  "author": "Daulet",
+  "private": true,
+  "scripts": {
+    "team": "node src/team-service.js",
+    "match": "node src/match-service.js",
+    "scoring": "node src/scoring-service.js",
+    "relay": "node src/outbox-relay.js",
+    "notifications": "node src/notification-service.js",
+    "query": "node src/query-service.js",
+    "seed": "node scripts/seed-teams.js",
+    "simulate": "node scripts/simulate-match.js",
+    "race": "node scripts/concurrency-test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ioredis": "^5.4.2",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.13.1",
+    "protobufjs": "^7.4.0"
+  }
+}

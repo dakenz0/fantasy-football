@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Local tool settings
+.claude/
+
+# Environment files (may hold secrets)
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local data and Docker volumes (if they are ever bind-mounted into the project)
+data/
+volumes/
+pgdata/
+*.aof
+*.rdb
+
+# Scratch, temp and backup files
+scratch/
+tmp/
+*.tmp
+*.bak
+*.swp
+*~
+*.orig
+*.tgz
